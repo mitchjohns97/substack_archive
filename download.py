@@ -51,7 +51,7 @@ MIN_VALID_AUDIO_SIZE = 10_000  # 10 KB — real audio files are much larger
 RATE_LIMIT_PDF_SIZE = 6331
 
 # Rate limiting — delays in seconds
-BASE_ARTICLE_DELAY = 0.5       # delay between articles
+BASE_ARTICLE_DELAY = 1.0       # delay between articles
 RATE_LIMIT_BACKOFF_BASE = 10   # initial backoff when rate limited
 MAX_ARTICLE_RETRIES = 3        # retries per article on rate limit
 
@@ -435,7 +435,7 @@ def fetch_archive(base_url: str, cookies: dict[str, str]) -> list[dict]:
         posts.extend(batch)
         print(f"  Fetched {len(posts)} posts so far...")
         offset += limit
-        time.sleep(1)  # Small delay between pagination requests
+        time.sleep(2)  # Polite delay between pagination requests
 
     return posts
 
@@ -582,12 +582,14 @@ def fetch_post_body_html(pub_url: str, slug: str, req_cookies: dict[str, str]) -
     """
     pub_url = pub_url.rstrip("/")
     api_url = f"{pub_url}/api/v1/posts/{slug}"
-    max_retries = 4
+    max_retries = 5
     for attempt in range(max_retries):
         try:
+            # Proactive polite delay — avoids triggering rate limits in the first place
+            time.sleep(0.8)
             resp = requests.get(api_url, cookies=req_cookies, timeout=20)
             if resp.status_code == 429:
-                wait = (2 ** attempt) * 5  # 5s, 10s, 20s, 40s
+                wait = (2 ** attempt) * 10  # 10s, 20s, 40s, 80s, 160s
                 print(f"  API rate limited, waiting {wait}s...")
                 time.sleep(wait)
                 continue
