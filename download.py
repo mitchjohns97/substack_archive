@@ -571,6 +571,36 @@ def build_epub(post: dict, html_content: str, output_path: Path, req_cookies: di
 
 
 # ---------------------------------------------------------------------------
+# Post content fetching via API (avoids Playwright for epub/json/markdown)
+# ---------------------------------------------------------------------------
+
+def fetch_post_body_html(pub_url: str, slug: str, req_cookies: dict[str, str]) -> str | None:
+    """Fetch the full body_html for a single post via the Substack JSON API.
+
+    This is much lighter than a Playwright page visit and not subject to
+    browser-based bot detection. Returns None on failure.
+    """
+    pub_url = pub_url.rstrip("/")
+    api_url = f"{pub_url}/api/v1/posts/{slug}"
+    max_retries = 4
+    for attempt in range(max_retries):
+        try:
+            resp = requests.get(api_url, cookies=req_cookies, timeout=20)
+            if resp.status_code == 429:
+                wait = (2 ** attempt) * 5  # 5s, 10s, 20s, 40s
+                print(f"  API rate limited, waiting {wait}s...")
+                time.sleep(wait)
+                continue
+            if resp.status_code == 200:
+                data = resp.json()
+                return data.get("body_html") or data.get("body_html_draft") or None
+            return None
+        except Exception:
+            return None
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Audio helpers
 # ---------------------------------------------------------------------------
 
@@ -1031,6 +1061,12 @@ def download_publication(
                     )
                     if need_html_content:
                         body_html = post.get("body_html")
+
+                        # Try the post API before opening a browser — lighter, no bot detection
+                        if not body_html and slug:
+                            body_html = fetch_post_body_html(pub_url, slug, req_cookies)
+
+                        # Last resort: Playwright page scrape
                         if not body_html:
                             if not page_opened:
                                 page = context.new_page()
@@ -1110,10 +1146,17 @@ def download_publication(
                         else:
                             category = classify_without_page(audience)
                             if category is None:
-                                page = context.new_page()
-                                page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
-                                page_opened = True
-                                category = classify_article(page, audience)
+                                # Try to infer from body_html length (avoids browser visit)
+                                if body_html and len(body_html) > 800:
+                                    category = "paid"
+                                elif body_html:
+                                    category = "preview"
+                                else:
+                                    # Only open browser as last resort
+                                    page = context.new_page()
+                                    page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
+                                    page_opened = True
+                                    category = classify_article(page, audience)
 
                     if page_opened and page:
                         page.close()
@@ -1592,6 +1635,8 @@ def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url
 
                     if need_epub or need_json:
                         body_html = post.get("body_html")
+                        if not body_html and slug:
+                            body_html = fetch_post_body_html(pub_url, slug, req_cookies)
                         if not body_html:
                             if not page_opened:
                                 page = context.new_page()
