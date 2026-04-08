@@ -7,6 +7,10 @@ import re
 import sys
 import time
 import shutil
+import sqlite3
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -23,6 +27,12 @@ try:
     HAS_YT_DLP = True
 except ImportError:
     HAS_YT_DLP = False
+
+try:
+    import markdownify as md_lib
+    HAS_MARKDOWNIFY = True
+except ImportError:
+    HAS_MARKDOWNIFY = False
 
 
 # ---------------------------------------------------------------------------
@@ -41,9 +51,15 @@ MIN_VALID_AUDIO_SIZE = 10_000  # 10 KB — real audio files are much larger
 RATE_LIMIT_PDF_SIZE = 6331
 
 # Rate limiting — delays in seconds
-BASE_ARTICLE_DELAY = 1.0       # delay between articles
+BASE_ARTICLE_DELAY = 0.5       # delay between articles
 RATE_LIMIT_BACKOFF_BASE = 10   # initial backoff when rate limited
 MAX_ARTICLE_RETRIES = 3        # retries per article on rate limit
+
+# Watchdog: if no article completes in this many seconds, restart the browser
+WATCHDOG_TIMEOUT = 300  # 5 minutes
+
+# Per-publication subprocess timeout (seconds)
+PUB_SUBPROCESS_TIMEOUT = 7200  # 2 hours
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +235,90 @@ def upsert_record(records: dict[tuple[str, str], dict], record: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# SQLite index
+# ---------------------------------------------------------------------------
+
+DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS archive (
+    publication     TEXT NOT NULL,
+    post_id         TEXT NOT NULL,
+    title           TEXT,
+    slug            TEXT,
+    url             TEXT,
+    post_date       TEXT,
+    author          TEXT,
+    audience        TEXT,
+    category        TEXT,
+    formats_downloaded TEXT,
+    download_date   TEXT,
+    last_checked    TEXT,
+    PRIMARY KEY (publication, post_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pub ON archive (publication);
+"""
+
+
+def open_db(path: Path) -> sqlite3.Connection:
+    """Open (or create) the SQLite archive database with WAL mode."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(DB_SCHEMA)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.commit()
+    return conn
+
+
+def load_db(path: Path) -> dict[tuple[str, str], dict]:
+    """Load archive_index.db into a dict keyed by (publication, post_id)."""
+    if not path.exists():
+        return {}
+    conn = open_db(path)
+    rows = conn.execute("SELECT * FROM archive").fetchall()
+    conn.close()
+    return {(r["publication"], r["post_id"]): dict(r) for r in rows}
+
+
+def save_db_record(path: Path, record: dict) -> None:
+    """Upsert a single record into the SQLite database (thread-safe)."""
+    conn = open_db(path)
+    cols = CSV_COLUMNS
+    placeholders = ", ".join("?" * len(cols))
+    col_names = ", ".join(cols)
+    update_clause = ", ".join(f"{c} = excluded.{c}" for c in cols if c not in ("publication", "post_id"))
+    values = [record.get(c, "") for c in cols]
+    conn.execute(
+        f"INSERT INTO archive ({col_names}) VALUES ({placeholders}) "
+        f"ON CONFLICT(publication, post_id) DO UPDATE SET {update_clause}",
+        values,
+    )
+    conn.commit()
+    conn.close()
+
+
+def migrate_csv_to_db(csv_path: Path, db_path: Path) -> int:
+    """Migrate archive_index.csv to archive_index.db. Returns migrated row count."""
+    records = load_csv(csv_path)
+    conn = open_db(db_path)
+    count = 0
+    for record in records.values():
+        cols = CSV_COLUMNS
+        placeholders = ", ".join("?" * len(cols))
+        col_names = ", ".join(cols)
+        update_clause = ", ".join(f"{c} = excluded.{c}" for c in cols if c not in ("publication", "post_id"))
+        values = [record.get(c, "") for c in cols]
+        conn.execute(
+            f"INSERT INTO archive ({col_names}) VALUES ({placeholders}) "
+            f"ON CONFLICT(publication, post_id) DO UPDATE SET {update_clause}",
+            values,
+        )
+        count += 1
+    conn.commit()
+    conn.close()
+    return count
+
+
+# ---------------------------------------------------------------------------
 # Category detection
 # ---------------------------------------------------------------------------
 
@@ -344,7 +444,42 @@ def fetch_archive(base_url: str, cookies: dict[str, str]) -> list[dict]:
 # EPUB generation
 # ---------------------------------------------------------------------------
 
-def build_epub(post: dict, html_content: str, output_path: Path, req_cookies: dict[str, str]):
+def _collect_img_urls(img) -> list[str]:
+    """Return ordered list of URLs to try for an img tag (S3 first, then CDN)."""
+    urls = []
+    data_attrs = img.get("data-attrs")
+    if data_attrs:
+        try:
+            attrs = json.loads(data_attrs)
+            s3_src = attrs.get("src")
+            if s3_src:
+                urls.append(s3_src)
+        except (json.JSONDecodeError, TypeError):
+            pass
+    cdn_src = img.get("src")
+    if cdn_src and cdn_src not in urls:
+        urls.append(cdn_src)
+    return [("https:" + u if u.startswith("//") else u) for u in urls]
+
+
+def _fetch_image(urls_to_try: list[str], req_cookies: dict[str, str]) -> tuple[bytes, str] | None:
+    """Download an image, trying each URL in order. Returns (content, content_type) or None."""
+    img_headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    }
+    for src in urls_to_try:
+        try:
+            resp = requests.get(src, cookies=req_cookies, headers=img_headers, timeout=15)
+            resp.raise_for_status()
+            return resp.content, resp.headers.get("content-type", "image/jpeg")
+        except Exception:
+            continue
+    return None
+
+
+def build_epub(post: dict, html_content: str, output_path: Path, req_cookies: dict[str, str],
+               embed_images: bool = True):
     """Build an EPUB file from a post's HTML content."""
     book = epub.EpubBook()
 
@@ -377,65 +512,51 @@ def build_epub(post: dict, html_content: str, output_path: Path, req_cookies: di
         if "object-fit-cover" in classes:
             img.decompose()
 
-    # Embed content images
-    img_headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    }
-    image_count = 0
-    for img in soup.find_all("img"):
-        # Build list of URLs to try: S3 original first, then CDN fallback
-        urls_to_try = []
-        data_attrs = img.get("data-attrs")
-        if data_attrs:
-            try:
-                attrs = json.loads(data_attrs)
-                s3_src = attrs.get("src")
-                if s3_src:
-                    urls_to_try.append(s3_src)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        cdn_src = img.get("src")
-        if cdn_src and cdn_src not in urls_to_try:
-            urls_to_try.append(cdn_src)
-        if not urls_to_try:
-            continue
+    imgs = soup.find_all("img")
 
-        # Fix protocol-relative URLs
-        urls_to_try = [("https:" + u if u.startswith("//") else u) for u in urls_to_try]
+    if embed_images and imgs:
+        # Collect URLs for all images
+        img_url_lists = [_collect_img_urls(img) for img in imgs]
 
-        img_resp = None
-        for src in urls_to_try:
-            try:
-                img_resp = requests.get(src, cookies=req_cookies, headers=img_headers, timeout=15)
-                img_resp.raise_for_status()
-                break  # success
-            except Exception:
-                img_resp = None
+        # Download all images in parallel
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            results = list(executor.map(
+                lambda urls: _fetch_image(urls, req_cookies) if urls else None,
+                img_url_lists,
+            ))
+
+        for image_count, (img, urls_to_try, result) in enumerate(zip(imgs, img_url_lists, results)):
+            if not urls_to_try:
+                continue
+            if result is None:
+                print(f"  Warning: failed to embed image ({urls_to_try[0][:80]})")
+                img.decompose()
                 continue
 
-        if not img_resp:
-            print(f"  Warning: failed to embed image ({urls_to_try[0][:80]})")
-            img.decompose()
-            continue
+            content, content_type = result
+            ext = content_type.split("/")[-1].split(";")[0]
+            if ext not in ("jpeg", "jpg", "png", "gif", "webp", "svg+xml"):
+                ext = "jpeg"
+            img_filename = f"image_{image_count}.{ext}"
+            img_item = epub.EpubImage()
+            img_item.file_name = f"images/{img_filename}"
+            img_item.media_type = content_type
+            img_item.content = content
+            book.add_item(img_item)
 
-        content_type = img_resp.headers.get("content-type", "image/jpeg")
-        ext = content_type.split("/")[-1].split(";")[0]
-        if ext not in ("jpeg", "jpg", "png", "gif", "webp", "svg+xml"):
-            ext = "jpeg"
-        img_filename = f"image_{image_count}.{ext}"
-        img_item = epub.EpubImage()
-        img_item.file_name = f"images/{img_filename}"
-        img_item.media_type = content_type
-        img_item.content = img_resp.content
-        book.add_item(img_item)
-        image_count += 1
-
-        # Clean up the img tag: just src and alt
-        new_attrs = {"src": f"images/{img_filename}"}
-        if img.get("alt"):
-            new_attrs["alt"] = img["alt"]
-        img.attrs = new_attrs
+            new_attrs = {"src": f"images/{img_filename}"}
+            if img.get("alt"):
+                new_attrs["alt"] = img["alt"]
+            img.attrs = new_attrs
+    elif not embed_images:
+        # Slim mode: keep CDN URLs as-is, just clean up attrs
+        for img in imgs:
+            urls = _collect_img_urls(img)
+            if urls:
+                new_attrs = {"src": urls[0]}
+                if img.get("alt"):
+                    new_attrs["alt"] = img["alt"]
+                img.attrs = new_attrs
 
     chapter = epub.EpubHtml(title=title, file_name="content.xhtml", lang="en")
     chapter.content = f"<h1>{title}</h1>\n{str(soup)}"
@@ -593,6 +714,38 @@ def _build_json(post: dict, body_html: str, category: str, output_path: Path):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+def _build_markdown(post: dict, body_html: str, category: str, output_path: Path):
+    """Write a Markdown export file with YAML frontmatter."""
+    if not HAS_MARKDOWNIFY:
+        print("  Warning: markdownify not installed; skipping markdown. Run: pip install markdownify")
+        return
+
+    author = post.get("publishedBylines", [{}])
+    author_name = author[0].get("name", "Unknown") if author else "Unknown"
+    post_date = (post.get("post_date") or "")[:10]
+    title = post.get("title", "Untitled")
+    url = post.get("canonical_url", "")
+    audience = post.get("audience", "")
+
+    markdown_body = md_lib.markdownify(body_html, heading_style="ATX", bullets="-")
+
+    # Escape any quotes in title for YAML safety
+    title_escaped = title.replace('"', '\\"')
+    frontmatter = f"""---
+title: "{title_escaped}"
+author: "{author_name}"
+date: "{post_date}"
+url: "{url}"
+audience: "{audience}"
+category: "{category}"
+---
+
+"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(frontmatter + markdown_body)
+
+
 def _setup_playwright_context(pub_url: str, cookies_list: list[dict], playwright):
     """Create a Playwright browser context with cookies for a publication.
 
@@ -645,6 +798,7 @@ def download_publication(
     overwrite: bool = False,
     batch_mode: bool = False,
     csv_records: dict | None = None,
+    embed_images: bool = True,
     **kwargs,
 ) -> dict:
     """Download all posts from a single publication. Returns a stats dict."""
@@ -652,11 +806,18 @@ def download_publication(
     subdomain = extract_subdomain(pub_url)
     out_dir = downloads_dir / subdomain
 
+    db_path = downloads_dir / "archive_index.db"
     csv_path = downloads_dir / "archive_index.csv"
-    if csv_records is None:
-        csv_records = load_csv(csv_path)
 
-    stats = {"publication": subdomain, "downloaded": 0, "skipped_posts": 0, "failures": []}
+    # Use SQLite as primary index; fall back to CSV for legacy compatibility
+    if csv_records is None:
+        if db_path.exists():
+            csv_records = load_db(db_path)
+        else:
+            csv_records = load_csv(csv_path)
+
+    stats = {"publication": subdomain, "downloaded": 0, "skipped_posts": 0, "failures": [],
+             "formats_saved": {}}
 
     # Handle existing directory
     if out_dir.exists():
@@ -693,6 +854,7 @@ def download_publication(
     need_epub = "epub" in formats
     need_json = "json" in formats
     need_audio = "audio" in formats
+    need_markdown = "markdown" in formats
     now_iso = datetime.now(timezone.utc).isoformat()
     revalidate = kwargs.get("revalidate", False)
 
@@ -702,6 +864,23 @@ def download_publication(
 
     with sync_playwright() as p:
         browser, context = _setup_playwright_context(pub_url, cookies_list, p)
+
+        # Watchdog: restart browser if no article completes in WATCHDOG_TIMEOUT seconds
+        _last_completion = [time.time()]
+        _watchdog_active = [True]
+
+        def _watchdog_fn():
+            while _watchdog_active[0]:
+                time.sleep(30)
+                if not _watchdog_active[0]:
+                    break
+                if time.time() - _last_completion[0] > WATCHDOG_TIMEOUT:
+                    print(f"  Watchdog: no article completed in {WATCHDOG_TIMEOUT}s, restarting browser...")
+                    restart_browser()
+                    _last_completion[0] = time.time()
+
+        _watchdog = threading.Thread(target=_watchdog_fn, daemon=True)
+        _watchdog.start()
 
         def restart_browser():
             nonlocal browser, context, articles_since_restart
@@ -732,10 +911,13 @@ def download_publication(
             json_path = out_dir / f"{basename}.json"
             audio_path = out_dir / f"{basename}.mp3"
 
+            md_path = out_dir / f"{basename}.md"
+
             pdf_exists = pdf_path.exists() if need_pdf else True
             epub_exists = epub_path.exists() if need_epub else True
             json_exists = json_path.exists() if need_json else True
             audio_exists = audio_path.exists() if need_audio else True
+            md_exists = md_path.exists() if need_markdown else True
 
             # In revalidate mode, treat invalid files as non-existent
             if revalidate and pdf_exists and need_pdf and not validate_pdf(pdf_path):
@@ -750,14 +932,14 @@ def download_publication(
             csv_key = (subdomain, post_id)
             existing_record = csv_records.get(csv_key)
 
-            if not overwrite and pdf_exists and epub_exists and json_exists and audio_exists:
-                # Skipped — but still ensure CSV entry exists
+            if not overwrite and pdf_exists and epub_exists and json_exists and audio_exists and md_exists:
+                # Skipped — but still ensure DB entry exists
                 if not existing_record:
                     category = classify_without_page(audience)
                     if category is None:
                         # Need a page visit to classify paid vs preview
                         page = context.new_page()
-                        page.goto(canonical, wait_until="networkidle", timeout=60000)
+                        page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                         category = classify_article(page, audience)
                         page.close()
                     # Determine which formats are on disk
@@ -770,13 +952,17 @@ def download_publication(
                         existing_formats.append("json")
                     if (out_dir / f"{basename}.mp3").exists():
                         existing_formats.append("audio")
-                    upsert_record(csv_records, {
+                    if (out_dir / f"{basename}.md").exists():
+                        existing_formats.append("markdown")
+                    rec = {
                         "publication": subdomain, "post_id": post_id, "title": title,
                         "slug": slug, "url": canonical, "post_date": post_date,
                         "author": author_name, "audience": audience, "category": category,
                         "formats_downloaded": ",".join(existing_formats),
                         "download_date": now_iso, "last_checked": now_iso,
-                    })
+                    }
+                    upsert_record(csv_records, rec)
+                    save_db_record(db_path, rec)
                 print(f"[{i}/{total}] Skipping (already exists): {basename}")
                 stats["skipped_posts"] += 1
                 continue
@@ -809,7 +995,7 @@ def download_publication(
                         page = context.new_page()
                         if need_audio:
                             page.on("response", _on_response)
-                        page.goto(canonical, wait_until="networkidle", timeout=60000)
+                        page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                         page_opened = True
 
                         # Check for rate limiting before saving
@@ -837,15 +1023,20 @@ def download_publication(
                         formats_saved.append("pdf")
                         print(f"[{i}/{total}] Saved: {basename}.pdf")
 
-                    # EPUB / JSON — need body_html
-                    if (need_epub and (overwrite or not epub_exists)) or (need_json and (overwrite or not json_exists)):
+                    # EPUB / JSON / Markdown — need body_html
+                    need_html_content = (
+                        (need_epub and (overwrite or not epub_exists)) or
+                        (need_json and (overwrite or not json_exists)) or
+                        (need_markdown and (overwrite or not md_exists))
+                    )
+                    if need_html_content:
                         body_html = post.get("body_html")
                         if not body_html:
                             if not page_opened:
                                 page = context.new_page()
                                 if need_audio:
                                     page.on("response", _on_response)
-                                page.goto(canonical, wait_until="networkidle", timeout=60000)
+                                page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                                 page_opened = True
                                 if is_page_rate_limited(page):
                                     rate_limited = True
@@ -858,7 +1049,8 @@ def download_publication(
 
                         if body_html:
                             if need_epub and (overwrite or not epub_exists):
-                                build_epub(post, body_html, epub_path, req_cookies)
+                                build_epub(post, body_html, epub_path, req_cookies,
+                                           embed_images=embed_images)
                                 formats_saved.append("epub")
                                 print(f"[{i}/{total}] Saved: {basename}.epub")
 
@@ -866,20 +1058,26 @@ def download_publication(
                                 if category is None:
                                     if not page_opened:
                                         page = context.new_page()
-                                        page.goto(canonical, wait_until="networkidle", timeout=60000)
+                                        page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                                         page_opened = True
                                     category = classify_article(page, audience)
-                                _build_json(post, body_html, category, json_path)
+                                _build_json(post, body_html, category or "free", json_path)
                                 formats_saved.append("json")
                                 print(f"[{i}/{total}] Saved: {basename}.json")
+
+                            if need_markdown and (overwrite or not md_exists):
+                                if category is None:
+                                    category = classify_without_page(audience) or "free"
+                                _build_markdown(post, body_html, category, md_path)
+                                if md_path.exists():
+                                    formats_saved.append("markdown")
+                                    print(f"[{i}/{total}] Saved: {basename}.md")
                         else:
                             msg = "no HTML content"
-                            if need_epub and (overwrite or not epub_exists):
-                                print(f"[{i}/{total}] No content found for EPUB: {title}")
-                                stats["failures"].append((title, f"{msg} for EPUB"))
-                            if need_json and (overwrite or not json_exists):
-                                print(f"[{i}/{total}] No content found for JSON: {title}")
-                                stats["failures"].append((title, f"{msg} for JSON"))
+                            for fmt, flag in [("epub", need_epub), ("json", need_json), ("markdown", need_markdown)]:
+                                if flag:
+                                    print(f"[{i}/{total}] No content found for {fmt.upper()}: {title}")
+                                    stats["failures"].append((title, f"{msg} for {fmt}"))
 
                     # Audio — detect and download
                     if need_audio and (overwrite or not audio_exists):
@@ -887,7 +1085,7 @@ def download_publication(
                         if not page_opened:
                             page = context.new_page()
                             page.on("response", _on_response)
-                            page.goto(canonical, wait_until="domcontentloaded", timeout=60000)
+                            page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                             # Poll briefly for audio elements instead of a fixed wait
                             for _ in range(5):
                                 if captured_audio_urls or page.query_selector("audio[src], audio source[src]"):
@@ -913,7 +1111,7 @@ def download_publication(
                             category = classify_without_page(audience)
                             if category is None:
                                 page = context.new_page()
-                                page.goto(canonical, wait_until="networkidle", timeout=60000)
+                                page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                                 page_opened = True
                                 category = classify_article(page, audience)
 
@@ -930,17 +1128,26 @@ def download_publication(
                         all_formats.add("json")
                     if audio_path.exists():
                         all_formats.add("audio")
+                    if md_path.exists():
+                        all_formats.add("markdown")
 
-                    upsert_record(csv_records, {
+                    rec = {
                         "publication": subdomain, "post_id": post_id, "title": title,
                         "slug": slug, "url": canonical, "post_date": post_date,
                         "author": author_name, "audience": audience, "category": category,
                         "formats_downloaded": ",".join(sorted(all_formats)),
                         "download_date": now_iso, "last_checked": now_iso,
-                    })
+                    }
+                    upsert_record(csv_records, rec)
+                    save_db_record(db_path, rec)
 
                     if formats_saved:
                         stats["downloaded"] += 1
+                        for fmt in formats_saved:
+                            stats["formats_saved"][fmt] = stats["formats_saved"].get(fmt, 0) + 1
+
+                    # Signal watchdog that an article completed
+                    _last_completion[0] = time.time()
 
                     # Success — decay delay back toward baseline
                     current_delay = max(BASE_ARTICLE_DELAY, current_delay * 0.9)
@@ -974,9 +1181,10 @@ def download_publication(
 
             time.sleep(current_delay)
 
+        _watchdog_active[0] = False
         browser.close()
 
-    # Save CSV after this publication
+    # Save CSV (legacy) and SQLite after this publication
     save_csv(csv_path, csv_records)
     return stats
 
@@ -1082,15 +1290,16 @@ def interactive_mode():
     print()
 
     # Formats
-    print("Formats [pdf, epub, json, audio] (press Enter for pdf, epub, json)")
+    print("Formats [pdf, epub, json, markdown, audio] (press Enter for epub, json)")
     fmt_input = input("> ").strip().lower()
     if not fmt_input:
-        formats = ["pdf", "epub", "json"]
+        formats = ["epub", "json"]
     else:
-        formats = [f.strip() for f in re.split(r"[,\s]+", fmt_input) if f.strip() in ("pdf", "epub", "json", "audio")]
+        formats = [f.strip() for f in re.split(r"[,\s]+", fmt_input)
+                   if f.strip() in ("pdf", "epub", "json", "markdown", "audio")]
         if not formats:
-            print("No valid formats specified. Using pdf, epub, and json.")
-            formats = ["pdf", "epub", "json"]
+            print("No valid formats specified. Using epub and json.")
+            formats = ["epub", "json"]
     print()
 
     # Save directory
@@ -1118,8 +1327,37 @@ def interactive_mode():
         print("\nDone.")
 
 
-def run_batch_mode(subs_url, cookies_list, req_cookies, formats, downloads_dir, overwrite, auto_confirm=False, revalidate=False):
-    """Fetch subscriptions and download all publications."""
+def _run_single_publication_subprocess(pub_url, formats, downloads_dir, overwrite, revalidate, embed_images, timeout):
+    """Spawn download_publication for one pub as a child process. Returns (status, subdomain)."""
+    subdomain = extract_subdomain(pub_url)
+    cmd = [
+        sys.executable, __file__,
+        pub_url,
+        "--format", *formats,
+        "--yes",
+        "--_subprocess",
+    ]
+    if overwrite:
+        cmd.append("--overwrite")
+    if revalidate:
+        cmd.append("--revalidate")
+    if not embed_images:
+        cmd.append("--no-embed-images")
+
+    try:
+        result = subprocess.run(cmd, timeout=timeout)
+        return ("ok" if result.returncode == 0 else "failed"), subdomain
+    except subprocess.TimeoutExpired:
+        return "timeout", subdomain
+    except Exception as e:
+        print(f"  Subprocess error for {subdomain}: {e}")
+        return "failed", subdomain
+
+
+def run_batch_mode(subs_url, cookies_list, req_cookies, formats, downloads_dir, overwrite,
+                   auto_confirm=False, revalidate=False, workers=1, embed_images=True,
+                   pub_timeout=PUB_SUBPROCESS_TIMEOUT):
+    """Fetch subscriptions and download all publications using per-pub subprocess isolation."""
     print(f"Fetching subscriptions from {subs_url}...")
     pub_urls = fetch_subscriptions(subs_url, cookies_list)
 
@@ -1139,47 +1377,77 @@ def run_batch_mode(subs_url, cookies_list, req_cookies, formats, downloads_dir, 
     else:
         print(f"\nProceeding with {len(pub_urls)} publications (auto-confirmed)...")
 
-    csv_path = downloads_dir / "archive_index.csv"
-    csv_records = load_csv(csv_path)
+    # Batch state file — tracks completed publications for resume-on-restart
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    state_path = downloads_dir / "batch_state.json"
+    if state_path.exists():
+        with open(state_path) as f:
+            state = json.load(f)
+    else:
+        state = {"completed": [], "failed": [], "timed_out": []}
 
-    all_stats = []
-    for idx, pub_url in enumerate(pub_urls, 1):
-        if idx > 1:
-            # Add delay between publications to avoid rate limits
-            print(f"\nWaiting 5 seconds before next publication...")
-            time.sleep(5)
+    completed_set = set(state["completed"])
+    pending = [u for u in pub_urls if extract_subdomain(u) not in completed_set]
+    if len(pending) < len(pub_urls):
+        print(f"  Resuming: {len(pub_urls) - len(pending)} already completed, {len(pending)} remaining.")
 
-        try:
-            stats = download_publication(
-                pub_url, cookies_list, req_cookies, formats,
-                downloads_dir, overwrite=overwrite, batch_mode=True,
-                csv_records=csv_records, revalidate=revalidate,
-            )
-            all_stats.append(stats)
-        except Exception as e:
-            subdomain = extract_subdomain(pub_url)
-            print(f"\nFATAL ERROR processing {subdomain}: {e}")
-            print("Continuing to next publication...")
-            all_stats.append({"publication": subdomain, "downloaded": 0, "skipped_posts": 0, "failures": [("FATAL", str(e))]})
+    batch_start = time.time()
+    results = {"ok": [], "failed": [], "timeout": []}
 
-    # Summary
-    total_downloaded = sum(s["downloaded"] for s in all_stats)
-    total_skipped_posts = sum(s.get("skipped_posts", 0) for s in all_stats)
-    total_failures = sum(len(s["failures"]) for s in all_stats)
+    def _process(pub_url):
+        subdomain = extract_subdomain(pub_url)
+        print(f"\n[batch] Starting {subdomain}...")
+        status, sub = _run_single_publication_subprocess(
+            pub_url, formats, downloads_dir, overwrite, revalidate, embed_images, pub_timeout)
+        print(f"[batch] {subdomain}: {status}")
+        state[{"ok": "completed", "failed": "failed", "timeout": "timed_out"}[status]].append(subdomain)
+        with open(state_path, "w") as f:
+            json.dump(state, f, indent=2)
+        return status, subdomain
 
-    print(f"\nDone. {len(pub_urls)} publications, {total_downloaded} new posts downloaded, {total_skipped_posts} posts skipped (already exist), {total_failures} failures.")
+    if workers <= 1:
+        for pub_url in pending:
+            status, subdomain = _process(pub_url)
+            results[status].append(subdomain)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for status, subdomain in ex.map(_process, pending):
+                results[status].append(subdomain)
 
-    failed_posts = [(s["publication"], f, r) for s in all_stats for f, r in s["failures"]]
-    if failed_posts:
-        print("Failed posts:")
-        for pub, title, reason in failed_posts:
-            print(f'  - {pub}: "{title}" ({reason})')
+    # Print structured summary
+    elapsed = time.time() - batch_start
+    h, m = divmod(int(elapsed), 3600)
+    m, s = divmod(m, 60)
+    duration_str = f"{h}h {m}m {s}s" if h else f"{m}m {s}s"
+
+    # Tally new posts by reading batch_state (subprocess stats not available in parent)
+    n_completed = len(results["ok"]) + len(completed_set)
+    n_failed = len(results["failed"])
+    n_timeout = len(results["timeout"])
+
+    print(f"""
+╔══════════════════════════════════════════╗
+  Batch run complete
+  publications: {n_completed} completed, {n_failed} failed, {n_timeout} timed out
+  formats: {', '.join(formats)}
+  duration: {duration_str}
+╚══════════════════════════════════════════╝""")
+
+    if results["failed"]:
+        print("  Failed:", ", ".join(results["failed"]))
+    if results["timeout"]:
+        print("  Timed out:", ", ".join(results["timeout"]))
+
+    # Clean up state file on full success
+    if not results["failed"] and not results["timeout"]:
+        state_path.unlink(missing_ok=True)
 
 
 def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url=None, auto_confirm=False):
     """Refresh mode: check for new articles and re-check preview articles."""
+    db_path = downloads_dir / "archive_index.db"
     csv_path = downloads_dir / "archive_index.csv"
-    csv_records = load_csv(csv_path)
+    csv_records = load_db(db_path) if db_path.exists() else load_csv(csv_path)
 
     # Determine publications to check
     if subs_url:
@@ -1316,7 +1584,7 @@ def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url
                         page = context.new_page()
                         if need_audio:
                             page.on("response", _on_resp_new)
-                        page.goto(canonical, wait_until="networkidle", timeout=60000)
+                        page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                         page_opened = True
                         category = classify_article(page, audience)
                         page.pdf(path=str(pdf_path), format="A4", print_background=True)
@@ -1329,7 +1597,7 @@ def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url
                                 page = context.new_page()
                                 if need_audio:
                                     page.on("response", _on_resp_new)
-                                page.goto(canonical, wait_until="networkidle", timeout=60000)
+                                page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                                 page_opened = True
                             el = page.query_selector(".available-content, .post-content, article")
                             body_html = el.inner_html() if el else None
@@ -1341,7 +1609,7 @@ def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url
                                 if category is None:
                                     if not page_opened:
                                         page = context.new_page()
-                                        page.goto(canonical, wait_until="networkidle", timeout=60000)
+                                        page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                                         page_opened = True
                                     category = classify_article(page, audience)
                                 _build_json(post, body_html, category, json_path)
@@ -1370,7 +1638,7 @@ def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url
                             category = classify_without_page(audience)
                             if category is None:
                                 page = context.new_page()
-                                page.goto(canonical, wait_until="networkidle", timeout=60000)
+                                page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                                 page_opened = True
                                 category = classify_article(page, audience)
 
@@ -1420,7 +1688,7 @@ def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url
                     page = context.new_page()
                     if "audio" in formats:
                         page.on("response", _on_resp_preview)
-                    page.goto(canonical, wait_until="networkidle", timeout=60000)
+                    page.goto(canonical, wait_until="domcontentloaded", timeout=30000)
                     new_category = classify_article(page, audience)
 
                     if new_category == "paid":
@@ -1487,8 +1755,10 @@ def run_refresh_mode(cookies_list, req_cookies, formats, downloads_dir, subs_url
 
             browser.close()
 
-        # Save CSV after each publication
+        # Save index after each publication
         save_csv(csv_path, csv_records)
+        for rec in csv_records.values():
+            save_db_record(db_path, rec)
 
     print(f"\nRefresh complete. {total_new} new articles downloaded, {total_upgraded} upgraded from preview to paid.")
 
@@ -1499,27 +1769,53 @@ def main():
         interactive_mode()
         return
 
-    parser = argparse.ArgumentParser(description="Download Substack archives as PDF/EPUB/JSON.")
+    parser = argparse.ArgumentParser(description="Download Substack archives as EPUB/JSON/PDF/Markdown.")
     parser.add_argument("url", nargs="?", help="Publication URL (e.g. https://samkriss.substack.com/)")
     parser.add_argument("--subscriptions", metavar="URL", help="Subscriptions page URL for batch mode")
     parser.add_argument(
         "--format",
         nargs="+",
-        choices=["pdf", "epub", "json", "audio"],
-        default=["pdf", "epub"],
+        choices=["pdf", "epub", "json", "markdown", "audio"],
+        default=["epub", "json"],
         dest="formats",
-        help="Output format(s): pdf, epub, json (default: pdf epub)",
+        help="Output format(s) (default: epub json). Use --lean for json-only.",
     )
-    parser.add_argument("--overwrite", action="store_true", help="In batch mode, overwrite existing folders")
+    parser.add_argument("--lean", action="store_true",
+                        help="JSON-only mode — fastest, smallest. Ideal for large full-library runs.")
+    parser.add_argument("--no-embed-images", action="store_true", dest="no_embed_images",
+                        help="EPUB slim mode: keep CDN image URLs instead of embedding (much smaller files).")
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing files")
     parser.add_argument("--refresh", action="store_true", help="Check for new articles and re-check preview articles")
-    parser.add_argument("--revalidate", action="store_true", help="Re-check and re-download invalid/corrupt files (rate-limited PDFs, etc.)")
+    parser.add_argument("--revalidate", action="store_true", help="Re-check and re-download invalid/corrupt files")
     parser.add_argument("-y", "--yes", action="store_true", dest="auto_confirm", help="Skip confirmation prompts")
+    parser.add_argument("--workers", type=int, default=1, metavar="N",
+                        help="Number of publications to download in parallel (default: 1). Each uses a Playwright instance (~200-400MB RAM).")
+    parser.add_argument("--pub-timeout", type=int, default=PUB_SUBPROCESS_TIMEOUT, metavar="SEC",
+                        help=f"Per-publication subprocess timeout in seconds (default: {PUB_SUBPROCESS_TIMEOUT})")
+    parser.add_argument("--migrate-db", action="store_true",
+                        help="Migrate archive_index.csv to archive_index.db (SQLite) and exit.")
+    # Internal flag: used when this script spawns itself as a subprocess for one publication
+    parser.add_argument("--_subprocess", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if not args.url and not args.subscriptions and not args.refresh:
-        parser.error("Provide a publication URL, --subscriptions URL, or --refresh.")
+    if args.lean:
+        args.formats = ["json"]
+
+    if not args.url and not args.subscriptions and not args.refresh and not args.migrate_db:
+        parser.error("Provide a publication URL, --subscriptions URL, --refresh, or --migrate-db.")
 
     downloads_dir = Path("downloads")
+
+    if args.migrate_db:
+        csv_path = downloads_dir / "archive_index.csv"
+        db_path = downloads_dir / "archive_index.db"
+        if not csv_path.exists():
+            print(f"No CSV found at {csv_path}")
+            sys.exit(1)
+        print(f"Migrating {csv_path} → {db_path}...")
+        count = migrate_csv_to_db(csv_path, db_path)
+        print(f"Done. Migrated {count} records.")
+        return
 
     # Extract cookies
     print("Extracting cookies from Chrome...")
@@ -1527,21 +1823,28 @@ def main():
     req_cookies = cookies_as_request_dict(cookies_list)
     print(f"Got {len(cookies_list)} cookies.\n")
 
+    embed_images = not args.no_embed_images
+
     if args.refresh:
         run_refresh_mode(cookies_list, req_cookies, args.formats, downloads_dir,
                         subs_url=args.subscriptions, auto_confirm=args.auto_confirm)
     elif args.subscriptions:
+        if args._subprocess:
+            # Should not happen, but guard against it
+            parser.error("--_subprocess cannot be used with --subscriptions")
         run_batch_mode(args.subscriptions, cookies_list, req_cookies, args.formats, downloads_dir,
                       overwrite=args.overwrite, auto_confirm=args.auto_confirm,
-                      revalidate=args.revalidate)
+                      revalidate=args.revalidate, workers=args.workers,
+                      embed_images=embed_images, pub_timeout=args.pub_timeout)
     else:
-        # Single publication mode
+        # Single publication mode (also used by subprocess isolation)
         download_publication(
             args.url, cookies_list, req_cookies, args.formats,
-            downloads_dir, overwrite=False, batch_mode=False,
-            revalidate=args.revalidate,
+            downloads_dir, overwrite=args.overwrite, batch_mode=args._subprocess,
+            revalidate=args.revalidate, embed_images=embed_images,
         )
-        print("\nDone.")
+        if not args._subprocess:
+            print("\nDone.")
 
 
 if __name__ == "__main__":
