@@ -1,0 +1,6 @@
+downloads/
+download_progress.log
+__pycache__/
+*.pyc
+.DS_Store
+.claude/

@@ -1,0 +1,6 @@
+playwright
+rookiepy
+requests
+ebooklib
+beautifulsoup4
+yt-dlp
