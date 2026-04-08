@@ -829,6 +829,7 @@ def download_publication(
     downloads_dir: Path,
     overwrite: bool = False,
     batch_mode: bool = False,
+    auto_confirm: bool = False,
     csv_records: dict | None = None,
     embed_images: bool = True,
     **kwargs,
@@ -856,7 +857,7 @@ def download_publication(
         if overwrite:
             print(f"Overwriting {subdomain} (removing all existing files)...")
             shutil.rmtree(out_dir)
-        elif not batch_mode:
+        elif not batch_mode and not auto_confirm:
             answer = input(f'"{out_dir}" already exists. Continue and skip existing posts? (y/n): ').strip().lower()
             if answer != "y":
                 print("Exiting.")
@@ -1888,7 +1889,8 @@ def main():
         download_publication(
             args.url, cookies_list, req_cookies, args.formats,
             downloads_dir, overwrite=args.overwrite, batch_mode=args._subprocess,
-            revalidate=args.revalidate, embed_images=embed_images,
+            auto_confirm=args.auto_confirm, revalidate=args.revalidate,
+            embed_images=embed_images,
         )
         if not args._subprocess:
             print("\nDone.")
