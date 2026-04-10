@@ -1135,7 +1135,17 @@ def download_publication(
                         # Network captures first (more reliable), then DOM
                         audio_urls = list(dict.fromkeys(captured_audio_urls + audio_urls))
                         if audio_urls:
-                            if download_audio(audio_urls[0], audio_path, req_cookies):
+                            # Retry audio download with backoff — CDN rate limits quickly
+                            audio_saved = False
+                            for audio_attempt in range(4):
+                                if audio_attempt > 0:
+                                    wait = (2 ** audio_attempt) * 5  # 10s, 20s, 40s
+                                    print(f"  Audio rate limited, waiting {wait}s (attempt {audio_attempt + 1}/4)...")
+                                    time.sleep(wait)
+                                if download_audio(audio_urls[0], audio_path, req_cookies):
+                                    audio_saved = True
+                                    break
+                            if audio_saved:
                                 formats_saved.append("audio")
                                 print(f"[{i}/{total}] Saved: {basename}.mp3")
                             else:
